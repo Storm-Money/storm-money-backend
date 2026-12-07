@@ -1,309 +1,206 @@
-# storm-money-backend
+# Storm Money · storm-money-backend
 
-Event indexer + leaderboard API for the `storm-economy` Soroban contract
-(`CBO4POPU3FQXXYE353LKO6KNHT2QJRZGOFDTQEKELS3H2ZZBNEPF3SOE`, Stellar
-testnet). Fills the gap the chain side doesn't: nothing today answers
-"who's played, what are the best scores, how many games finished" without
-hand-querying RPC per address.
+The indexer and read-only API for **Storm Money: Chain Edition**. It follows the [storm-economy contract](https://github.com/Storm-Money/storm-economy-contract)'s events on the Stellar testnet, stores them in Postgres, and serves the leaderboard and stats that the [web client](https://github.com/Storm-Money/storm-money-web) shows.
 
-This is a solo-dev project. One service, one database, no microservices,
-no queue, no separate worker process. That's a deliberate scope decision,
-not a placeholder for "more later" -- see **Why this shape** below.
+**Live:** https://backend-production-fb315.up.railway.app · [`/health`](https://backend-production-fb315.up.railway.app/health) · [`/stats`](https://backend-production-fb315.up.railway.app/stats) · [`/leaderboard`](https://backend-production-fb315.up.railway.app/leaderboard)
 
-## What it does
+**Contents:** [What Storm Money is](#what-storm-money-is) · [How the repositories fit together](#how-the-repositories-fit-together) · [User workflow](#user-workflow) · [Roadmap](#roadmap) · [How it works](#how-it-works) · [API](#api) · [Configuration](#configuration) · [Run locally](#run-locally) · [Deploy](#deploy) · [Limitations](#limitations) · [Project layout](#project-layout) · [Contributing](#contributing) · [Licence](#licence)
 
-1. **Indexer** (`src/indexer/`, `src/stellar/`): polls Stellar RPC's
-   `getEvents` for the contract's three event types (`RoundResolved`,
-   `ActionTaken`, `GameFinished`), decodes the XDR, and stores both the
-   raw event log and a derived per-player projection.
-2. **Database** (`src/db/`): Postgres. `events` is the append-only log;
-   `games` is one row per player (derived); `leaderboard` is a view over
-   `games`.
-3. **API** (`src/api/`): a small read-only Express app serving the
-   leaderboard, per-player history, and aggregate stats to the browser
-   client (or anything else).
+## What Storm Money is
 
-## Why this shape
+Storm Money is a 20-round personal-finance game about one idea: **buy things that pay you, until what they pay covers what you spend.** You start with 10 cash and a salary of 8 per round. Expenses start at 5 and rise every 3 rounds. Each round you get two actions: buy a **stall** (+1 income per round), buy a **business** (+4 per round), or do a **side hustle** (+3 cash now). A die roll at the start of each round can bring a market dip, an emergency bill or a storm that destroys an uninsured asset. You become **Free** when your passive income covers your expenses. Your final score is passive income minus expenses at round 20. Running out of cash means bankruptcy.
 
-**Language: TypeScript/Node, not Rust or Python.** The contract is Rust
-and `sim.py` is Python, but neither is the right fit for *this* piece.
-The browser client already talks to the contract through
-`@stellar/stellar-sdk`'s JS build -- using the same SDK here means one
-decode implementation to get right, not two (a Rust XDR decoder and a JS
-one that have to agree). Node's ecosystem for "small indexer + REST API"
-(Express, `pg`, cron-free polling loops) is also just more boring and
-well-trodden for this shape of service than standing up an equivalent in
-Rust or Python would be for a solo maintainer. `sim.py` stays Python and
-untouched; this project mirrors its *stat definitions* (see Stats below),
-not its language.
+**Chain Edition** runs the whole economy as a smart contract on the Stellar testnet. Every move is a real signed transaction, so anyone can replay any game from the public event log. The audience is crypto-curious players. They learn the money lesson and, along the way, what an on-chain app is: keys, signatures, fees, public state, and why on-chain randomness is hard.
 
-**Polling, not streaming -- and it's not a close call.** Stellar RPC's
-`getEvents` is a paginated JSON-RPC method. There is no public
-push/subscribe channel for Soroban contract events (unlike Horizon's SSE
-streaming for classic payments/operations). The only way to get a push
-feed is to run your own Core/captive-core ingestion pipeline, which is a
-lot of permanent infrastructure for a contract that sees a handful of
-transactions during an actual play session and zero the rest of the
-time. Polling every 10s is already tighter than the game needs (the
-browser client re-fetches `get_state` after every tx anyway) and is
-nowhere near any RPC provider's rate limit for a single-contract filter.
+| | |
+|---|---|
+| **Network** | Stellar **testnet** only. Test tokens, no real money. |
+| **Live contract** | `CBO4POPU3FQXXYE353LKO6KNHT2QJRZGOFDTQEKELS3H2ZZBNEPF3SOE` ([Stellar Expert](https://stellar.expert/explorer/testnet/contract/CBO4POPU3FQXXYE353LKO6KNHT2QJRZGOFDTQEKELS3H2ZZBNEPF3SOE)) |
+| **Leaderboard API** | https://backend-production-fb315.up.railway.app ([`/stats`](https://backend-production-fb315.up.railway.app/stats)) |
+| **Play it** | **https://storm-money.github.io/storm-money-web/** (GitHub Pages, deployed from `main` of storm-money-web) |
+| **Success metric** | **Completion rate**: games finished ÷ games joined. On 2026-12-06 it was 1 finished out of 8 started. |
 
-**One service, not several.** Indexer and API share one Postgres
-connection pool and one process (`src/index.ts` starts both). Splitting
-them into separate deployables would mean two Railway services, two sets
-of env vars, and a coordination problem (what if the API starts before
-the indexer has ever run?) to solve a scaling problem this contract does
-not have. If write volume ever genuinely outgrows one process, the first
-move is a bigger Postgres plan and a longer poll interval, not a second
-service.
+## How the repositories fit together
 
-## What the API cannot show you (a contract gap, not a bug here)
+| Repository | What it is | Runs on |
+|---|---|---|
+| [storm-economy-contract](https://github.com/Storm-Money/storm-economy-contract) | The game rules and every player's state, as a Soroban smart contract written in Rust. **The source of truth.** | Stellar testnet |
+| [storm-money-web](https://github.com/Storm-Money/storm-money-web) | The game client: a static page that creates a player key, signs transactions and calls the contract directly. | GitHub Pages |
+| [storm-money-backend](https://github.com/Storm-Money/storm-money-backend) | An indexer plus a read-only API. It copies contract events into Postgres and serves the leaderboard and stats. | Railway (Node + Postgres) |
 
-`take_loan`, `repay_loan`, and `buy_insurance` do **not** publish
-contract events (see `storm-economy/src/lib.rs` -- only `roll_and_pay`
-and `take_action` call `.publish(&env)`, and only on the paths that emit
-`RoundResolved`/`ActionTaken`/`GameFinished`). That means loan and
-insurance activity is invisible to this indexer and this API -- only a
-direct `get_state` call against the contract can see it. The `games`
-table's `stalls_bought` / `businesses_bought` / `side_hustles` counters
-are accurate; there is no `loans_taken` counter because there is nothing
-to count it from. If that coverage gap matters later, it's a contract
-change (add events to those three calls), not a backend one.
+```mermaid
+flowchart LR
+  subgraph browser["Browser"]
+    W["storm-money-web<br/>(index.html · app.js)"]
+  end
+  subgraph chain["Stellar testnet"]
+    C["storm-economy contract<br/>(game state + rules)"]
+    R["Stellar RPC"]
+  end
+  subgraph railway["Railway"]
+    B["storm-money-backend<br/>(indexer + API)"]
+    D[("Postgres")]
+  end
+  W -- "signed txs: join, roll_and_pay, take_action, …" --> R --> C
+  W -- "get_state (read)" --> R
+  C -. "contract events" .-> R
+  B -- "getEvents, every 10 s" --> R
+  B --> D
+  W -- "GET /leaderboard, /stats" --> B
+```
 
-## Decode layer: verified against the live contract, not guessed
+Three rules keep this simple:
 
-`src/stellar/decode.ts` is pinned against **real events pulled from the
-live testnet contract** on 2026-10-26 (see `test/fixtures/sample-events.json`
-and `test/decode.test.ts`), not against an assumption about how
-`#[contractevent]` serializes. Two things worth knowing if you touch this
-layer:
+1. **The contract is the only source of truth.** The backend is a cache of public events. If it is down or behind, gameplay still works; only the leaderboard goes stale.
+2. **The web client talks to the chain directly.** There is no game server and no custody. The player's browser holds a disposable testnet key and signs its own transactions.
+3. **The contract ID is the link between the repos.** It appears in three places, and they must match: `CONTRACT_ID` at the top of the web client's `app.js`, the backend's `CONTRACT_ID` environment variable, and the deployments table in the contract README. The contract has no upgrade function, so any rule change produces a new contract ID. That means updating all three, in the order set out in [storm-economy-contract#14](https://github.com/Storm-Money/storm-economy-contract/issues/14).
 
-- `rpc.Server#getEvents()` (the JS SDK call) returns already-parsed
-  `xdr.ScVal` objects for `topic`/`value` and a `Contract` object for
-  `contractId` -- *not* the base64 strings the raw JSON-RPC wire format
-  uses. `src/stellar/rpc.ts` re-serializes those back to base64 XDR
-  before handing them to `decode.ts`, so there is exactly one decode path
-  to keep correct, and it's the one the unit tests exercise directly
-  against captured wire-format fixtures.
-- Event names arrive as snake_case symbols (`"round_resolved"`, not
-  `"RoundResolved"`), and fieldless enum variants (`EventRoll`, `Action`)
-  decode as one-element arrays (`["Emergency"]`), both confirmed live.
+## User workflow
 
-### Two real bugs this verification caught
+| # | The player… | What happens underneath |
+|---|---|---|
+| 1 | Opens the page | The web client loads the Stellar SDK and reads the leaderboard from the backend. |
+| 2 | Clicks **Create your identity** | Generates an Ed25519 keypair in the browser. It is stored in `localStorage` and shown on screen on purpose. |
+| 3 | Clicks **Get funded** | Friendbot sends test XLM to that address to pay transaction fees. |
+| 4 | Picks a persona and name, then joins | Signed `join(player, persona)`. The persona changes real numbers on-chain; the name and avatar stay in the browser. |
+| 5 | Plays a round | Signed `roll_and_pay` (die, payday, bankruptcy check), then up to two `take_action` calls. Loans, repayment and insurance are optional free actions. |
+| 6 | Repeats to round 20 | The last action publishes `GameFinished` with the score. A bankrupt game ends early with score −999. |
+| 7 | Checks the leaderboard | The backend has indexed the events and ranks finished games by score. |
 
-Building this against actual testnet traffic (not just the Rust source)
-surfaced two indexer bugs that would have silently stalled the whole
-pipeline forever on a quiet contract -- exactly the failure mode that's
-easy to miss if you only ever test against a dense, high-volume feed:
+**The known problem in this flow** is step 5: a full game takes 61 or more signed transactions, and most players stop partway. Cutting a round to a single transaction is the top roadmap item.
 
-1. **The RPC's own `cursor` field advances even on a page with zero
-   matching events.** This contract is quiet enough that most scan
-   windows return no events. Deriving the next cursor from `events.at(-1)`
-   (the obvious approach) means an empty page can't advance, so the
-   indexer re-scans the same empty window forever. Fixed by always
-   reading `cursor` from the response.
-2. **The provider bounds each scan to a fixed ledger window (observed:
-   ~10,000 ledgers) regardless of the requested `limit`.** A page
-   "shorter than `limit`" does **not** mean "caught up to the tip" --
-   confirmed live, a call starting ~111,000 ledgers before the chain tip
-   returned 0 events and a cursor only ~10,000 ledgers further along.
-   The poller now decodes the ledger number embedded in the cursor
-   (`cursorLedger()` in `rpc.ts` -- the toid's high 32 bits) and keeps
-   paging until that number reaches `latestLedger`, with a hard cap
-   (`MAX_PAGES_PER_CYCLE`) as a safety net.
+## Roadmap
 
-Both were caught by actually running the indexer against the live
-contract end-to-end (migrations -> backfill -> API) before calling this
-done, not by reasoning about the RPC spec in the abstract.
+The cross-repo tracking issue is [storm-economy-contract#14](https://github.com/Storm-Money/storm-economy-contract/issues/14). If this section and that issue disagree, the issue is right.
 
-## Stats: comparable to `sim.py`'s regression gate
+**Now: in review**
+- CI on all three repos: contract [#12](https://github.com/Storm-Money/storm-economy-contract/pull/12), backend [#62](https://github.com/Storm-Money/storm-money-backend/pull/62), web [#13](https://github.com/Storm-Money/storm-money-web/pull/13).
+- Contract **v3** ([contract#13](https://github.com/Storm-Money/storm-economy-contract/pull/13)). It adds `play_round`, which plays a whole round in one transaction, `get_config`, which reports the rule numbers, and events for joins, loans and insurance. It is already deployed on testnet at `CDRJL2JJEFNL6DZSA5HROPVSOIMLUI2374ZZSY7LATLG5YM7DBH4BUJ5`, but nothing uses it yet.
+- Backend decodes v3 events ([backend#63](https://github.com/Storm-Money/storm-money-backend/pull/63)) and fixes the Railway TLS crash-loop ([backend#64](https://github.com/Storm-Money/storm-money-backend/pull/64)).
+- Web: round planner ([web#14](https://github.com/Storm-Money/storm-money-web/pull/14)) and an in-game layout that keeps the next round above the fold ([web#15](https://github.com/Storm-Money/storm-money-web/pull/15)).
 
-`GET /stats` deliberately mirrors the field definitions in `sim.py`'s
-`solo_stats()`: `bankrupt_rate` and `free_rate` use the same denominator
-(completed games only), and `median_score` includes the bankrupt sentinel
-in the sample, same as `statistics.median(scores)` there. The intent is
-that a number from this endpoint can sit next to a row of `sim.py`'s
-`solo_table()` output and mean the same thing -- once there's enough real
-on-chain play to compare against the simulated bot strategies. (Note:
-the contract's bankrupt sentinel is `-999`; `sim.py`'s is `-100`. That
-mismatch is pre-existing between the contract and the simulator, not
-introduced here -- worth reconciling if a real side-by-side comparison
-ever gets built, but out of scope for this backend to fix.)
+**Next: switch to v3 and get it in front of players**
+1. Redeploy the backend from `main`. The live API is behind ([backend#65](https://github.com/Storm-Money/storm-money-backend/issues/65)).
+2. Decide what happens to leaderboard history when the contract ID changes ([backend#67](https://github.com/Storm-Money/storm-money-backend/issues/67)).
+3. Point the backend, then the web client, at v3. Each round becomes one signed transaction ([web#16](https://github.com/Storm-Money/storm-money-web/issues/16)).
+
+**After that**
+- Read the rule numbers from `get_config` instead of hardcoding them in the client ([web#18](https://github.com/Storm-Money/storm-money-web/issues/18)).
+- Add a browser smoke test in CI ([web#19](https://github.com/Storm-Money/storm-money-web/issues/19)).
+- Stop `play_round` from failing a whole round over one unaffordable action ([contract#15](https://github.com/Storm-Money/storm-economy-contract/issues/15)).
+- Turn database TLS verification back on outside Railway's private network ([backend#66](https://github.com/Storm-Money/storm-money-backend/issues/66)).
+
+**Open decisions**
+- Should the contract get an upgrade path, so a rule change stops leaving players behind on old contracts ([contract#16](https://github.com/Storm-Money/storm-economy-contract/issues/16))?
+
+**How we judge progress:** completion rate. The game is now public, so if one-transaction rounds don't raise it clearly above 1 in 8, the problem is the game, not the plumbing.
+
+## How it works
+
+One Node process does two jobs:
+
+1. **Indexer** (`src/indexer/`, `src/stellar/`). Every `POLL_INTERVAL_MS` it calls Stellar RPC `getEvents` for the contract, decodes each event's XDR, and stores it. It always takes the next cursor from the RPC response, not from the last event, so empty pages still move it forward. It keeps paging until the cursor's ledger reaches the chain tip.
+2. **API** (`src/api/`). An Express app serving read-only JSON with open CORS. Everything it serves is public chain data, and it has no write endpoints.
+
+**Storage** is Postgres:
+
+- `events`: an append-only raw log keyed by the RPC's `paging_token`.
+- `games`: one row per player per contract ID, derived from `events`.
+- `leaderboard`: a view over `games`.
+- `ingest_cursor`: where the indexer resumes.
+
+An event updates `games` only if its insert into `events` actually happened. Re-reading a range after a restart therefore changes nothing. Migrations live in `src/db/migrations/` and run automatically on start.
+
+There is no queue, no worker and no second service. For a contract with a few transactions per play session, one process and one database is the right size.
 
 ## API
 
-All responses are JSON. No auth -- this is a public read-only API over
-public chain data, served to a static browser client, so a blanket CORS
-allow is correct here, not a shortcut.
-
 | Endpoint | Returns |
 |---|---|
-| `GET /health` | DB connectivity + indexer cursor/last-indexed-ledger |
-| `GET /leaderboard?limit=&offset=` | Best `final_score` first (bankrupt games sort last automatically -- the contract's own `-999` sentinel does the work) |
-| `GET /players/:address` | That player's derived game summary |
-| `GET /players/:address/events?limit=&offset=` | That player's raw decoded event history, oldest first |
+| `GET /health` | Database status, the contract ID being indexed, and the indexer cursor and last ledger |
+| `GET /leaderboard?limit=&offset=` | Finished games, best `final_score` first. Bankrupt games (−999) sort last. |
+| `GET /players/:address` | One player's game summary |
+| `GET /players/:address/events?limit=&offset=` | One player's decoded events, oldest first |
 | `GET /stats` | `games_total`, `games_in_progress`, `bankrupt_rate`, `free_rate`, `median_score` |
 
-## Database
+Every query is scoped to the configured `CONTRACT_ID`.
 
-`src/db/migrations/001_init.sql` (applied by `src/db/migrate.ts`, a
-~40-line runner -- no migration framework dependency for one file):
+## Configuration
 
-- `events` -- append-only raw log, `paging_token` (the RPC's own
-  globally-ordered event ID) as primary key and idempotency gate.
-- `games` -- one row per player per contract generation (see
-  `002_multi_contract_games_key.sql` below for why "per contract
-  generation" was added after the fact).
-- `ingest_cursor` -- indexer resume position.
-- `leaderboard` -- a view over `games`.
+Copy [`.env.example`](.env.example) to `.env`. Don't commit `.env`.
 
-Projection is idempotent by construction: `storeEventsPage()`
-(`src/indexer/store.ts`) only applies an event to the `games` projection
-when `INSERT ... ON CONFLICT (paging_token) DO NOTHING` actually inserted
-a new row. Re-polling an already-seen range (which happens on every
-restart) is a safe no-op -- verified by restarting the process against a
-populated database and confirming event/game counts didn't move.
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | local Postgres | Postgres connection string. On Railway, use `${{Postgres.DATABASE_URL}}`. |
+| `CONTRACT_ID` | live v2 contract | The contract to index. It must match the web client's `CONTRACT_ID`. |
+| `RPC_URL` | `https://soroban-testnet.stellar.org` | Stellar RPC endpoint |
+| `POLL_INTERVAL_MS` | `10000` | Time between polls |
+| `POLL_PAGE_LIMIT` | `200` | Events requested per page |
+| `PORT` | `8080` | HTTP port |
 
-### `002_multi_contract_games_key.sql` -- a real bug this surfaced
+## Run locally
 
-The original schema keyed `games` on `player` alone, reasoning "the
-contract only allows one lifetime game per address, so this is a safe
-1:1 key." That reasoning assumed there would only ever be *one* contract.
-It broke the moment a second generation was deployed (the persona
-redeploy, see the top-level README): every app-level query (`/stats`,
-`/leaderboard`, both `/players/:address` routes) read from `games` and
-`leaderboard` with no `contract_id` filter at all, so a second
-generation's rows would have silently shown up mixed into the first
-generation's numbers -- and if the same wallet address ever joined both
-generations, `ON CONFLICT (player) DO UPDATE` would have folded the
-second game's event counts into the first game's row instead of giving
-it a row of its own.
-
-Caught before it caused visible corruption (no address in this project
-happened to reuse itself across generations yet), but the latent bug was
-real and would have fired silently the first time it did. Fixed by:
-widening the `games` primary key to `(player, contract_id)`; scoping
-every route (`stats.ts`, `leaderboard.ts`, both `players.ts` routes) to
-`config.contractId`; and scoping every `UPDATE ... WHERE player = $1` in
-`store.ts`'s projection logic to `WHERE player = $1 AND contract_id = $2`
-instead. `health.ts` already filtered by `config.contractId` and needed
-no change -- it was the one route that happened to get this right from
-the start.
-
-## Verification performed in this pass
-
-Everything below was actually run, not just written:
-
-- `npm test` -- 3 unit tests, decode logic pinned against real captured
-  testnet event payloads. Passing.
-- `npx tsc --noEmit` -- clean.
-- Full local integration run: started a scratch Postgres database, ran
-  migrations, started the service (indexer + API in one process) pointed
-  at the **live deployed testnet contract**, let it backfill from the
-  RPC's retention floor, and confirmed via `psql` and `curl` that:
-  - 11 real events across 5 real player addresses were decoded and
-    stored correctly (`action_taken` x6, `round_resolved` x5).
-  - `/health`, `/leaderboard`, `/stats`, `/players/:address`, and
-    `/players/:address/events` all returned correct, consistent data
-    for that real on-chain state.
-  - `/stats` correctly reported `games_total: 0` (no one has finished a
-    game yet on this contract) with `bankrupt_rate`/`free_rate` as
-    `null` rather than dividing by zero.
-  - Restarting the process against the already-populated database
-    resumed from the saved cursor with zero duplicate events or games.
-  - A bogus unrecognized event is rejected with a clear error rather
-    than silently indexed.
-
-The scratch database and local `.env` used for this were torn down
-afterward; nothing from that run is checked in.
-
-## Running locally
+Requirements: Node 20 or later and a Postgres database.
 
 ```bash
 npm install
-cp .env.example .env   # edit DATABASE_URL to point at a local Postgres
-npm run migrate        # idempotent; also runs automatically on `npm start`
-npm run dev             # indexer + API, with auto-reload
-```
-
-Then:
-
-```bash
+cp .env.example .env      # set DATABASE_URL
+npm run dev               # runs migrations, then the indexer and API, with reload
 curl localhost:8080/health
-curl localhost:8080/leaderboard
-curl localhost:8080/stats
 ```
 
-Run the unit tests any time with `npm test` (no database or network
-needed -- they run against fixed captured fixtures).
+```bash
+npm test                  # decode tests against captured real testnet events; no network or database needed
+npm run typecheck
+```
 
-## Deploying to Railway
+## Deploy
 
-**Status: deployed and live.** Running at
-`https://backend-production-fb315.up.railway.app` (indexer + API in one
-Railway service, plus a Railway-managed Postgres). `GET /health` returns
-real DB connectivity and the indexer's current cursor/ledger. The web
-client (`storm-money-web`) points its leaderboard fetch at this same URL.
-
-**Known open gap if you redeploy this from scratch:** as currently
-checked in, `src/db/pool.ts` sets strict TLS verification against any
-non-localhost `DATABASE_URL`. Railway's managed Postgres presents a
-self-signed cert on its internal network, so a fresh deploy against it
-will crash-loop on every start with `SELF_SIGNED_CERT_IN_CHAIN` until
-that file's `ssl` option is relaxed for that specific case. Confirmed
-live against the real deployed service above -- this is an open,
-disclosed gap in this repo's checked-in code, not a hypothetical.
-
-**Steps to redeploy or deploy a fork:**
+The service runs on Railway: one Node service plus Railway's Postgres. Nixpacks builds it from `package.json` and starts it with `npm start`, which applies migrations before serving. To deploy a fork:
 
 ```bash
-# 1. Sign in (opens your browser) and create the project + service in one step.
-railway up
-#    -- first run: creates a new Railway project from this directory.
-
-# 2. Add a Postgres database to that same project.
+railway up                                   # create the project and service
 railway add --database postgres
-
-# 3. Point the service at it and set the contract config.
-#    ${{Postgres.DATABASE_URL}} references the Postgres plugin's own
-#    connection string -- don't hardcode one.
 railway variable set DATABASE_URL='${{Postgres.DATABASE_URL}}'
 railway variable set CONTRACT_ID=CBO4POPU3FQXXYE353LKO6KNHT2QJRZGOFDTQEKELS3H2ZZBNEPF3SOE
 railway variable set RPC_URL=https://soroban-testnet.stellar.org
-
-# 4. Redeploy so the new variables take effect, then get a public URL.
-railway up
-railway domain
+railway up && railway domain
 ```
 
-Railway's Nixpacks builder auto-detects this as a Node project from
-`package.json` and runs `npm install` then `npm start` -- no Dockerfile
-or build config needed. `npm start` runs migrations before starting the
-server (see `src/index.ts`), so the first deploy against a fresh
-Postgres plugin creates its own schema; there's no separate "release
-command" step to wire up.
+**Known issue.** On `main`, `src/db/pool.ts` verifies TLS strictly. Railway's internal Postgres certificate is self-signed, so a fresh deploy crash-loops with `SELF_SIGNED_CERT_IN_CHAIN`. The fix is in review in [#64](https://github.com/Storm-Money/storm-money-backend/pull/64), and the follow-up hardening is tracked in [#66](https://github.com/Storm-Money/storm-money-backend/issues/66).
+
+**Changing `CONTRACT_ID`** starts a new, empty leaderboard, because rows are scoped per contract. Read [#67](https://github.com/Storm-Money/storm-money-backend/issues/67) before switching.
+
+## Limitations
+
+- **Loans and insurance are invisible to the indexer.** On the v2 contract, `join`, `take_loan`, `repay_loan` and `buy_insurance` publish no events. v3 adds them, and [#63](https://github.com/Storm-Money/storm-money-backend/pull/63) decodes them.
+- **The live deploy is behind `main`** ([#65](https://github.com/Storm-Money/storm-money-backend/issues/65)). For example, `completion_rate` is missing from the live `/stats`.
+- **`/stats` mirrors the game's balance simulator.** It uses the same denominators as the simulator's `solo_stats()`, so the numbers can be compared. The simulator's bankrupt score is −100, while the contract's is −999.
 
 ## Project layout
 
 ```
 src/
-  config.ts              env vars
-  db/
-    pool.ts               pg Pool
-    migrate.ts             tiny migration runner
-    migrations/001_init.sql
-  stellar/
-    decode.ts              XDR -> typed event (unit tested against live fixtures)
-    rpc.ts                 getEvents/getLatestLedger wrapper + the two bugs above
-  indexer/
-    store.ts                idempotent insert + games projection
-    poller.ts               poll loop, cursor persistence, backfill
-  api/
-    server.ts                Express app, CORS, error handling
-    util.ts                   pagination helpers
-    routes/{health,leaderboard,players,stats}.ts
-  index.ts                 entrypoint: migrate, start indexer loop, start API
+  index.ts                 entrypoint: migrate, start indexer, start API
+  config.ts                environment variables
+  stellar/rpc.ts           getEvents / getLatestLedger, cursor handling
+  stellar/decode.ts        XDR → typed events
+  indexer/poller.ts        poll loop and backfill
+  indexer/store.ts         idempotent insert + games projection
+  db/pool.ts, migrate.ts   pg pool and a small migration runner
+  db/migrations/*.sql
+  api/server.ts            Express app, CORS, errors
+  api/routes/              health, leaderboard, players, stats
 test/
-  decode.test.ts           pinned against real captured testnet payloads
-  fixtures/sample-events.json
+  decode.test.ts           pinned to real captured testnet events
+  fixtures/
+docs/HISTORY.md            build and verification log
 ```
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). In short: branch from `main`, and keep `npm test` and `npm run typecheck` passing. Pin any change to decoding against a captured real event. The build history and the bugs the live verification caught are in [docs/HISTORY.md](docs/HISTORY.md).
+
+## Licence
+
+[Apache-2.0](LICENSE), the same as the other two Storm Money repositories.
